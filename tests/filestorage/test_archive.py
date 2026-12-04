@@ -1,3 +1,5 @@
+import gzip
+import io
 import os
 import tarfile
 from pathlib import Path
@@ -118,12 +120,40 @@ def test_storage_from_config___archive_options_are_kept():
         assert result.archive_suffix() == "tar.zst"
 
 
-def _archive_with(members_dir, archive_fp, extra=None):
-    with tarfile.open(archive_fp, "w:gz") as tar:
+# How an archive is read: gzip, zstd with the default reader (the stdlib module on 3.14+, otherwise
+# `zstandard`), and zstd read as a stream by `zstandard` even where the stdlib module exists.
+ARCHIVE_READERS = [
+    "gz",
+    pytest.param("zst", marks=needs_zstd),
+    pytest.param("zst-stream", marks=pytest.mark.skipif(not HAS_ZSTANDARD, reason="zstandard not installed")),
+]
+
+
+@pytest.fixture(params=ARCHIVE_READERS)
+def archive_reader(request, monkeypatch):
+    if request.param == "zst-stream":
+        monkeypatch.setattr(archive, "_stdlib_zstd", lambda: None)
+    return request.param
+
+
+def _archive_with(members_dir, archive_fp, reader, extra=None):
+    """Write members_dir (plus an optional extra (TarInfo, data) member) as an archive for `reader`."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w") as tar:
         tar.add(members_dir, arcname=".")
         if extra:
             info, data = extra
             tar.addfile(info, data)
+    raw = buf.getvalue()
+
+    if reader == "gz":
+        data = gzip.compress(raw)
+    elif archive._stdlib_zstd():
+        data = archive._stdlib_zstd().compress(raw)
+    else:
+        data = archive._zstandard().ZstdCompressor().compress(raw)
+    Path(archive_fp).write_bytes(data)
+    assert is_zstd(archive_fp) == (reader != "gz")
 
 
 @pytest.fixture
@@ -134,7 +164,7 @@ def data_filter_default(monkeypatch):
     monkeypatch.setattr(tarfile.TarFile, "extraction_filter", staticmethod(tarfile.data_filter))
 
 
-def test_extract___absolute_symlinks_are_kept_under_data_filter_default(data_filter_default):
+def test_extract___absolute_symlinks_are_kept_under_data_filter_default(data_filter_default, archive_reader):
     """OasisPlatform run directories link model data into static/ with absolute symlinks (OasisPlatform#1500)."""
     with TemporaryDirectory() as model_data, TemporaryDirectory() as src, TemporaryDirectory() as work, \
             TemporaryDirectory() as dst:
@@ -142,8 +172,8 @@ def test_extract___absolute_symlinks_are_kept_under_data_filter_default(data_fil
         target.write_bytes(b"footprint")
         Path(src, "static").mkdir()
         os.symlink(target, Path(src, "static", "footprint.bin"))
-        archive_fp = os.path.join(work, "run.tar.gz")
-        _archive_with(src, archive_fp)
+        archive_fp = os.path.join(work, "run.tar")
+        _archive_with(src, archive_fp, archive_reader)
 
         extract_archive(archive_fp, dst)
 
@@ -152,18 +182,17 @@ def test_extract___absolute_symlinks_are_kept_under_data_filter_default(data_fil
         assert link.read_bytes() == b"footprint"
 
 
-def test_extract___members_outside_the_directory_are_refused():
+def test_extract___members_outside_the_directory_are_refused(archive_reader):
     if not hasattr(tarfile, "tar_filter"):
         pytest.skip("tarfile extraction filters not available")
-    import io
     with TemporaryDirectory() as root:
         src, dst = Path(root, "src"), Path(root, "dst")
         src.mkdir()
         Path(src, "ok.txt").write_text("ok")
         info = tarfile.TarInfo("../escape.txt")
         info.size = 3
-        archive_fp = os.path.join(root, "bad.tar.gz")
-        _archive_with(src, archive_fp, extra=(info, io.BytesIO(b"bad")))
+        archive_fp = os.path.join(root, "bad.tar")
+        _archive_with(src, archive_fp, archive_reader, extra=(info, io.BytesIO(b"bad")))
 
         with pytest.raises(tarfile.OutsideDestinationError):
             extract_archive(archive_fp, dst)
